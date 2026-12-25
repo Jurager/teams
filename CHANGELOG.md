@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.6.0
+
+### New
+
+- `$team->member($user)->overrides($permissions, $type)` returns the records of a type, models or external, whose rules decide the member's access. Use it to leave forbidden records out of a list, or to add the allowed ones.
+- `load()` without records reads every rule of the member. Checks on any record, including external ones, and team-wide checks then run no queries.
+
+### Changed
+
+- A check decided by a record rule no longer collects the permissions of the member's groups and role.
+
 ## 4.5.0
 
 ### New

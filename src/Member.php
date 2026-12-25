@@ -20,8 +20,12 @@ class Member
         $this->permissions = new MemberPermissions($this);
     }
 
-    /** Load a snapshot for record checks; role() and team-wide permissions remain live. */
-    public function load(iterable $records): static
+    /**
+     * Load a snapshot for record checks; role() and team-wide permissions remain live.
+     *
+     * Without records, the snapshot holds every rule of the member and serves the team-wide checks too.
+     */
+    public function load(?iterable $records = null): static
     {
         $this->permissions->load($records);
 
@@ -117,6 +121,18 @@ class Member
     public function inspect(string|BackedEnum $permission, Model|string|null $record = null, int|string|null $key = null): Response
     {
         return $this->permissions->check([$permission], $record, all: true, key: $key);
+    }
+
+    /**
+     * Get the records of the type whose rules decide the member's access: true when allowed, false when forbidden, by record key.
+     *
+     * Other records follow the team-wide permission. Of several permissions the member needs any, and a rule that forbids one of them wins.
+     *
+     * @return array<int, bool>
+     */
+    public function overrides(string|BackedEnum|array $permissions, string $type): array
+    {
+        return $this->permissions->overrides(Arr::wrap($permissions), $type);
     }
 
     public function assign(string|BackedEnum|Model $role): static

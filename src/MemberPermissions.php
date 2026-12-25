@@ -3,17 +3,19 @@
 namespace Jurager\Teams;
 
 use BackedEnum;
+use Closure;
 use Illuminate\Auth\Access\Response;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Jurager\Teams\Facades\Teams;
 
 /** The member's permission sources, optional snapshot, and authorization decisions. */
 class MemberPermissions
 {
-    /** @var array{role: Model|null, groups: array{0: Collection, 1: Collection}, records: array<string, int>, rules: Collection}|null */
+    /** @var array{role: Model|null, groups: array{0: Collection, 1: Collection}, complete: bool, records: array<string, int>, rules: Collection}|null */
     protected ?array $loaded = null;
 
     public function __construct(protected Member $member) {}
@@ -21,13 +23,16 @@ class MemberPermissions
     /**
      * Load the member's role, groups, and rules on the given records at once, so checks on these records run no queries.
      *
+     * Without records, load every rule of the member, so none of the checks run queries.
      * The loaded data is not refreshed, so load it right before the checks.
      */
-    public function load(iterable $records): static
+    public function load(?iterable $records = null): static
     {
         if ($this->member->user->owns($this->member->team)) {
             return $this;
         }
+
+        $isComplete = $records === null;
 
         $records = collect($records)
             ->filter(fn ($record): bool => $record instanceof Model && Record::from($record)->belongsTo($this->member->team));
@@ -38,9 +43,9 @@ class MemberPermissions
 
         $rules = collect();
 
-        if ($records->isNotEmpty() && $role !== null) {
+        if ($role !== null && ($isComplete || $records->isNotEmpty())) {
             $rules = $this->member->team->abilities()
-                ->forRecords($records)
+                ->when(! $isComplete, fn ($query) => $query->forRecords($records))
                 ->forRecipients([$this->member->user, ...$groups, $role])
                 ->with('permission')->get();
         }
@@ -48,11 +53,12 @@ class MemberPermissions
         $this->loaded = [
             'role' => $role,
             'groups' => [$global, $groups],
+            'complete' => $isComplete,
             'records' => $records
                 ->map(fn (Model $record) => $this->key($record))
                 ->flip()
                 ->all(),
-            'rules' => $rules,
+            'rules' => $rules->groupBy(fn (Model $rule): string => "{$rule->entity_type}:{$rule->entity_id}"),
         ];
 
         return $this;
@@ -70,6 +76,65 @@ class MemberPermissions
         }
 
         return $this->permissionSources()->flatten()->unique()->values()->all();
+    }
+
+    /**
+     * Get the decisions of the member's rules on the records of the type, by record key.
+     *
+     * Records that the rules leave to the team-wide permission are not listed. A rule that forbids any of the permissions wins.
+     *
+     * @param  list<string|BackedEnum>  $permissions
+     * @return array<int, bool>
+     */
+    public function overrides(array $permissions, string $type): array
+    {
+        if ($this->member->user->owns($this->member->team)) {
+            return [];
+        }
+
+        if (! ($this->loaded['complete'] ?? false)) {
+            return (new self($this->member))->load()->overrides($permissions, $type);
+        }
+
+        $type = Record::from($type, 0)->type;
+
+        return $this->loaded['rules']
+            ->filter(fn (Collection $rules): bool => $rules->first()->entity_type === $type)
+            ->mapWithKeys(fn (Collection $rules): array => [$rules->first()->entity_id => $this->override($permissions, $rules)])
+            ->reject(fn (?bool $isAllowed): bool => $isAllowed === null)
+            ->all();
+    }
+
+    /**
+     * Decide access to one record by its rules, or return null when they leave it to the team-wide permission.
+     *
+     * @param  list<string|BackedEnum>  $permissions
+     */
+    protected function override(array $permissions, Collection $rules): ?bool
+    {
+        $record = Record::from($rules->first()->entity_type, $rules->first()->entity_id);
+        $codes = $rules->pluck('permission.code')->all();
+        $isAllowed = null;
+
+        foreach ($permissions as $permission) {
+            $permission = $permission instanceof BackedEnum ? (string) $permission->value : $permission;
+
+            if (! $this->matches($codes, $permission)) {
+                continue;
+            }
+
+            $decision = Str::afterLast($this->allows($permission, $record)->code(), '_');
+
+            if ($decision === 'forbidden') {
+                return false;
+            }
+
+            if ($decision === 'allowed') {
+                $isAllowed = true;
+            }
+        }
+
+        return $isAllowed;
     }
 
     /**
@@ -95,6 +160,10 @@ class MemberPermissions
 
         if ($this->member->user->owns($this->member->team)) {
             return Response::allow(__('The user owns the team.'), 'team_owner');
+        }
+
+        if ($record?->model !== null && method_exists($record->model, 'isOwner') && $record->model->isOwner($this->member->user)) {
+            return Response::allow(__('The user owns the record.'), 'record_owner');
         }
 
         if ($record === null) {
@@ -132,10 +201,6 @@ class MemberPermissions
      */
     protected function allows(string $permission, Record $record): Response
     {
-        if ($record->model !== null && method_exists($record->model, 'isOwner') && $record->model->isOwner($this->member->user)) {
-            return Response::allow(__('The user owns the record.'), 'record_owner');
-        }
-
         [$globalGroups, $teamGroups] = $this->loaded['groups'] ?? $this->groups();
 
         if ($this->matches($globalGroups->flatMap->permissions->pluck('code')->all(), $permission)) {
@@ -152,8 +217,8 @@ class MemberPermissions
 
         // The member's own rules decide first, then the rules of their team groups, then of their role.
         return $this->decide($rules->get($this->key($this->member->user), collect()), [], $permission, 'user')
-            ?? $this->decide($teamGroups->flatMap(fn (Model $group) => $rules->get($this->key($group), collect())), $teamGroups->flatMap->permissions->pluck('code')->all(), $permission, 'group')
-            ?? $this->decide($rules->get($this->key($role), collect()), $role->permissions->pluck('code')->all(), $permission, 'role')
+            ?? $this->decide($teamGroups->flatMap(fn (Model $group) => $rules->get($this->key($group), collect())), fn (): array => $teamGroups->flatMap->permissions->pluck('code')->all(), $permission, 'group')
+            ?? $this->decide($rules->get($this->key($role), collect()), fn (): array => $role->permissions->pluck('code')->all(), $permission, 'role')
             ?? Response::deny(__('No permission grants access.'), 'missing_permission');
     }
 
@@ -164,13 +229,16 @@ class MemberPermissions
      */
     protected function permissionSources(): Collection
     {
-        $role = $this->member->role();
+        $isComplete = $this->loaded['complete'] ?? false;
+        $role = $isComplete ? $this->loaded['role'] : $this->member->role();
 
         if ($role === null) {
             return collect();
         }
 
-        $groups = $this->member->user->groups()->whereBelongsTo($this->member->team, 'team')->with('permissions')->get();
+        $groups = $isComplete
+            ? $this->loaded['groups'][1]
+            : $this->member->user->groups()->whereBelongsTo($this->member->team, 'team')->with('permissions')->get();
 
         return collect([
             'role' => $role->permissions->pluck('code')->all(),
@@ -202,9 +270,10 @@ class MemberPermissions
         $key = $record->key();
         $codes = Teams::model('permission')::codes($permission);
 
-        $rules = isset($this->loaded['records'][$key])
-            ? $this->loaded['rules']->filter(fn (Model $rule): bool => "{$rule->entity_type}:{$rule->entity_id}" === $key
-                && in_array($rule->permission?->code, $codes, true))
+        $isLoaded = ($this->loaded['complete'] ?? false) || isset($this->loaded['records'][$key]);
+
+        $rules = $isLoaded
+            ? $this->loaded['rules']->get($key, collect())->filter(fn (Model $rule): bool => in_array($rule->permission?->code, $codes, true))
             : $this->member->team->abilities()
                 ->forRecord($record)
                 ->forRecipients([$this->member->user, ...$groups, $role])
@@ -227,9 +296,9 @@ class MemberPermissions
      *
      * Returns null when this level has nothing to say, so the next level decides.
      *
-     * @param  list<string>  $granted
+     * @param  list<string>|Closure(): list<string>  $granted
      */
-    protected function decide(Collection $rules, array $granted, string $permission, string $source): ?Response
+    protected function decide(Collection $rules, array|Closure $granted, string $permission, string $source): ?Response
     {
         $rules = $rules->filter(fn (Model $rule): bool => $rule->expires_at?->isFuture() ?? true);
 
@@ -249,7 +318,7 @@ class MemberPermissions
             }, "{$source}_allowed");
         }
 
-        if ($this->matches($granted, $permission)) {
+        if ($this->matches(value($granted), $permission)) {
             return Response::allow($source === 'group' ? __('Granted by a group.') : __('Granted by the role.'), "{$source}_permission");
         }
 

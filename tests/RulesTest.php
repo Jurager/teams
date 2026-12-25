@@ -279,6 +279,35 @@ it('checks preloaded records without queries', function () {
         ->and(DB::getQueryLog())->toBeEmpty();
 });
 
+it('checks everything without queries after loading the member without records', function () {
+    $team = team();
+    $user = member($team, ['articles.view']);
+    $member = $team->member($user);
+    $group = $team->groups()->create(['code' => 'editors'])->grant('articles.edit')->add($user);
+    $article = article($team);
+    $member->forbid('articles.edit')->on($article);
+    $group->forbid('articles.view')->on('catalog.product', 7);
+
+    expect($member->load())->toBe($member);
+    $member->allow('articles.edit')->on($article);
+    $member->role()->grant('articles.delete');
+    DB::enableQueryLog();
+
+    expect($member->can('articles.edit', $article))->toBeFalse()
+        ->and($member->can('articles.view', $article))->toBeTrue()
+        ->and($member->can('articles.view', 'catalog.product', 7))->toBeFalse()
+        ->and($member->can('articles.view', 'catalog.product', 8))->toBeTrue()
+        ->and($member->overrides('articles.view', 'catalog.product'))->toBe([7 => false])
+        ->and($member->can(['articles.view', 'articles.edit']))->toBeTrue()
+        ->and($member->can('articles.delete'))->toBeFalse()
+        ->and($member->permissions())->toBe(['articles.view', 'articles.edit'])
+        ->and(DB::getQueryLog())->toBeEmpty();
+
+    $member->load();
+    expect($member->can('articles.edit', $article))->toBeTrue()
+        ->and($member->can('articles.delete'))->toBeTrue();
+});
+
 it('queries records that were not preloaded', function () {
     $team = team();
     $member = $team->member(member($team, ['articles.*']));

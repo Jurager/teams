@@ -153,7 +153,46 @@ foreach ($articles as $article) {
 }
 ```
 
+Without records, `load` reads every rule of the member. Checks on any record, including [external](#external-records) ones, and team-wide checks then run no queries:
+
+```php
+$member = $team->member($user)->load();
+
+$member->can('products.view', 'catalog.product', 42);
+$member->can('products.view');
+```
+
 The loaded data isn't refreshed, so load it right before the checks.
+
+## Listing Records
+
+To apply the rules to a list, use the `overrides` method. It returns the keys of the records whose rules decide the member's access, with `true` for allowed and `false` for forbidden. Every other record follows the team-wide permission:
+
+```php
+$member = $team->member($user);
+
+$overrides = $member->overrides('articles.view', Article::class); // [42 => false, 57 => true]
+
+$articles = Article::query()
+    ->whereBelongsTo($team)
+    ->when(
+        $member->can('articles.view'),
+        fn ($query) => $query->whereKeyNot(array_keys($overrides, false, true)),
+        fn ($query) => $query->whereKey(array_keys($overrides, true, true)),
+    )
+    ->paginate(15);
+```
+
+For external records, pass their resource type:
+
+```php
+$member->overrides('products.view', 'catalog.product');
+```
+
+If you pass several permissions, the member needs any of them, and a rule that forbids one of them wins.
+
+> [!NOTE]
+> Overrides come from the rules alone. They don't reflect [record owners](#record-owners) or [global groups](groups.md#global-groups), which pass every record check.
 
 ## How Access Is Decided
 
